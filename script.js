@@ -3,6 +3,8 @@ const FREE_HINTS = { easy: 4, medium: 3, hard: 1 };
 const DIFFICULTY_RANGE = { easy: [3, 4], medium: [4, 5], hard: [7, 12] };
 const DIFFICULTIES = ['easy', 'medium', 'hard'];
 
+const ALT_PATH_LIMIT = 3;
+const ALT_PATH_SEARCH_CAP = 300;
 const BASE_SCORE = 100;
 const HINT_PENALTY = 10;
 const INVALID_PENALTY = 5;
@@ -10,12 +12,16 @@ const TIME_BONUS = 50;
 const SECONDS_PER_OPTIMAL_MOVE = 20;
 const SPEED_DEMON_LIMIT = 30;
 const LEADERBOARD_SIZE = 10;
+const SHARE_URL = 'https://playwordbound.vercel.app/';
+const MAX_FREEZES = 2;
+const BANNER_MS = 2600;
 
 const KEYS = {
   leaderboard: 'wordbound_leaderboard',
   stats: 'wordbound_stats',
   achievements: 'wordbound_achievements',
   theme: 'wordbound_theme',
+  indicator: 'wordbound_indicator',
 };
 
 const TABS = {
@@ -44,6 +50,7 @@ const state = {
   tab: 'daily-easy',
   lbMode: 4,
   lastResult: null,
+  indicator: true,
 };
 
 const $ = id => document.getElementById(id);
@@ -74,6 +81,9 @@ function defaultStats() {
     dailyStreak: 0,
     lastDailyDate: null,
     dailyDone: { easy: null, hard: null },
+    freezes: 0,
+    lastFreezeUsed: null,
+    lastFreezeEarned: null,
     flags: { perfectLadder: false, minimalist: false, noMistakes: false, speedDemon: false },
   };
 }
@@ -94,6 +104,12 @@ function dateKey(date = new Date()) {
 function yesterdayKey() {
   const d = new Date();
   d.setDate(d.getDate() - 1);
+  return dateKey(d);
+}
+
+function daysAgoKey(n) {
+  const d = new Date();
+  d.setDate(d.getDate() - n);
   return dateKey(d);
 }
 
@@ -216,6 +232,60 @@ function findNextMove(current, distToTarget, used) {
   return options.length > 0 ? options[0] : null;
 }
 
+function stepDistances(path, distToTarget) {
+  return path.map(w => distToTarget.get(w));
+}
+
+function stepOnPath(dists, i) {
+  return i > 0 && dists[i] === dists[i - 1] - 1;
+}
+
+function ratingFor(moves, optimal, hints) {
+  const extra = moves - optimal;
+  if (extra <= 0) return hints === 0 ? 'Eagle' : 'Par';
+  if (extra === 1) return 'Bogey';
+  return 'Double bogey+';
+}
+
+function findShortestPaths(start, target, distToTarget, exclude = [], limit = ALT_PATH_LIMIT) {
+  const found = [];
+  let visited = 0;
+  const walk = (word, path) => {
+    if (found.length >= ALT_PATH_SEARCH_CAP || visited >= ALT_PATH_SEARCH_CAP * 40) return;
+    visited++;
+    if (word === target) {
+      found.push(path.slice());
+      return;
+    }
+    const d = distToTarget.get(word);
+    for (const next of getGraph(word.length).get(word)) {
+      if (distToTarget.get(next) === d - 1) {
+        path.push(next);
+        walk(next, path);
+        path.pop();
+      }
+    }
+  };
+  walk(start, [start]);
+
+  const same = (a, b) => a.length === b.length && a.every((w, i) => w === b[i]);
+  const pool = found.filter(p => !same(p, exclude));
+  const differences = (a, b) => a.reduce((n, w, i) => n + (w === b[i] ? 0 : 1), 0);
+  const chosen = [];
+  const against = exclude.length ? [exclude] : [];
+  while (chosen.length < limit && pool.length) {
+    let bestIndex = 0;
+    let bestScore = -1;
+    pool.forEach((p, i) => {
+      const refs = against.concat(chosen);
+      const score = refs.length ? Math.min(...refs.map(r => differences(p, r))) : 0;
+      if (score > bestScore) { bestScore = score; bestIndex = i; }
+    });
+    chosen.push(pool.splice(bestIndex, 1)[0]);
+  }
+  return { paths: chosen, total: found.length, capped: found.length >= ALT_PATH_SEARCH_CAP };
+}
+
 function computeScore({ optimal, moves, hints, invalid, seconds }) {
   let score = BASE_SCORE;
   const extraMoves = Math.max(0, moves - optimal);
@@ -278,14 +348,81 @@ function effectiveStreak(stats) {
   if (stats.lastDailyDate === dateKey() || stats.lastDailyDate === yesterdayKey()) {
     return stats.dailyStreak;
   }
+  if (stats.lastDailyDate === daysAgoKey(2) && stats.freezes > 0) {
+    return stats.dailyStreak;
+  }
   return 0;
 }
 
 function updateDailyStreak(stats) {
   const today = dateKey();
-  if (stats.lastDailyDate === today) return;
-  stats.dailyStreak = stats.lastDailyDate === yesterdayKey() ? stats.dailyStreak + 1 : 1;
+  const outcome = { freezeUsed: false, freezeEarned: false };
+  if (stats.lastDailyDate === today) return outcome;
+  if (stats.lastDailyDate === yesterdayKey()) {
+    stats.dailyStreak = stats.dailyStreak + 1;
+  } else if (stats.lastDailyDate === daysAgoKey(2) && stats.freezes > 0 && stats.dailyStreak > 0) {
+    stats.dailyStreak = stats.dailyStreak + 1;
+    stats.freezes--;
+    stats.lastFreezeUsed = yesterdayKey();
+    outcome.freezeUsed = true;
+  } else {
+    stats.dailyStreak = 1;
+  }
   stats.lastDailyDate = today;
+  return outcome;
+}
+
+function earnFreeze(stats) {
+  const today = dateKey();
+  if (stats.lastFreezeEarned === today || stats.freezes >= MAX_FREEZES) return false;
+  stats.freezes++;
+  stats.lastFreezeEarned = today;
+  return true;
+}
+
+function loadIndicator() {
+  try {
+    return localStorage.getItem(KEYS.indicator) !== 'off';
+  } catch (e) {
+    return true;
+  }
+}
+
+function indicatorAllowed() {
+  return !!state.puzzle && state.puzzle.difficulty !== 'hard';
+}
+
+function indicatorActive() {
+  return state.indicator && indicatorAllowed();
+}
+
+function setIndicator(on) {
+  state.indicator = on;
+  try { localStorage.setItem(KEYS.indicator, on ? 'on' : 'off'); } catch (e) { }
+  renderIndicatorToggle();
+  if (!indicatorActive()) updateCloseness(null);
+}
+
+function renderIndicatorToggle() {
+  const btn = $('btn-indicator');
+  const allowed = indicatorAllowed();
+  btn.disabled = !allowed;
+  btn.setAttribute('aria-pressed', String(indicatorActive()));
+  btn.textContent = allowed ? `Closer/farther: ${state.indicator ? 'On' : 'Off'}` : 'Closer/farther: off on Hard';
+}
+
+function updateCloseness(direction) {
+  const el = $('closeness');
+  if (!direction || !indicatorActive()) {
+    el.hidden = true;
+    el.className = 'closeness';
+    el.textContent = '';
+    return;
+  }
+  const labels = { closer: 'Getting closer', same: 'Same distance', farther: 'Moving away' };
+  el.hidden = false;
+  el.className = 'closeness ' + direction;
+  el.textContent = labels[direction];
 }
 
 function loadTheme() {
@@ -351,6 +488,7 @@ async function startPuzzle({ mode = 4, difficulty = 'medium', variant = null } =
 
   state.puzzle = puzzle;
   resetRunState(puzzle);
+  updateCloseness(null);
 
   const stats = getStats();
   stats.started++;
@@ -406,10 +544,10 @@ function submitWord() {
     return;
   }
   const prevDist = state.puzzle.distToTarget.get(prev);
-  showMessage(
-    newDist < prevDist ? "You're getting closer!" : 'Nice move. Keep climbing.',
-    'success'
-  );
+  if (indicatorActive()) {
+    updateCloseness(newDist < prevDist ? 'closer' : newDist === prevDist ? 'same' : 'farther');
+  }
+  showMessage('Nice move. Keep climbing.', 'success');
 }
 
 function rejectWord(text) {
@@ -459,6 +597,7 @@ async function resetPuzzle() {
   if (!state.puzzle) return;
   if (!(await askConfirm('Reset this puzzle? Your ladder, moves and hints will be cleared.'))) return;
   resetRunState(state.puzzle);
+  updateCloseness(null);
   renderGame(false);
   startTimer();
   $('word-input').value = '';
@@ -482,6 +621,9 @@ function completePuzzle() {
     moves: state.moves, optimal: p.optimal, hints: state.hintsUsed,
     invalid: state.invalid, seconds, score, path: state.ladder.slice(),
     date: new Date().toISOString(),
+    stepDists: stepDistances(state.ladder, p.distToTarget),
+    rating: ratingFor(state.moves, p.optimal, state.hintsUsed),
+    freezeUsed: false, freezeEarned: false, streak: 0,
   };
 
   const stats = getStats();
@@ -502,7 +644,11 @@ function completePuzzle() {
   if (score > stats.bestScore[p.mode]) stats.bestScore[p.mode] = score;
   if (p.daily) {
     stats.dailyDone[p.variant] = dateKey();
-    updateDailyStreak(stats);
+    const outcome = updateDailyStreak(stats);
+    result.freezeUsed = outcome.freezeUsed;
+    if (p.variant === 'hard') result.freezeEarned = earnFreeze(stats);
+    result.streak = stats.dailyStreak;
+    result.freezes = stats.freezes;
   }
   save(KEYS.stats, stats);
 
@@ -596,6 +742,8 @@ function showView(name) {
     v.hidden = v.id !== 'view-' + name;
   });
   $('site-header').hidden = name === 'intro';
+  $('btn-answer').hidden = name !== 'victory';
+  setAnswerOpen(false);
   if (name !== 'game') stopTimer();
   window.scrollTo(0, 0);
 }
@@ -614,6 +762,8 @@ function renderGame(animateLast) {
     ? `Daily ${capitalise(p.variant)}`
     : `${p.mode} Letters · ${capitalise(p.difficulty)}`;
   $('target-word').textContent = p.target;
+  $('move-line').textContent = `Moves ${state.moves} · Par ${p.optimal}`;
+  renderIndicatorToggle();
 
   const input = $('word-input');
   input.maxLength = p.mode;
@@ -657,8 +807,105 @@ function capitalise(text) {
   return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
+function monthName(date) {
+  return date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+function shareLabel(r) {
+  if (r.daily) return `Daily ${capitalise(r.variant)}`;
+  return r.mode === 5 ? `5 Letters · ${capitalise(r.difficulty)}` : `Unlimited · ${capitalise(r.difficulty)}`;
+}
+
+function buildShareText(r) {
+  const squares = r.path.slice(1).map((w, i) => stepOnPath(r.stepDists, i + 1) ? '🟩' : '🟨').join('');
+  return [
+    `WordBound · ${shareLabel(r)} · ${monthName(new Date(r.date))}`,
+    `${r.rating} · ${r.moves} moves (par ${r.optimal}) · ${r.hints} ${r.hints === 1 ? 'hint' : 'hints'} · ${formatTime(r.seconds)}`,
+    squares,
+    SHARE_URL,
+  ].join('\n');
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (e) {
+    try {
+      const area = document.createElement('textarea');
+      area.value = text;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      const ok = document.execCommand('copy');
+      area.remove();
+      return ok;
+    } catch (err) {
+      return false;
+    }
+  }
+}
+
+let shareNoteTimer = null;
+
+async function shareResult() {
+  const r = state.lastResult;
+  if (!r) return;
+  const ok = await copyText(buildShareText(r));
+  const note = $('share-note');
+  note.textContent = ok ? 'Copied! Paste it anywhere.' : "Couldn't copy on this browser.";
+  clearTimeout(shareNoteTimer);
+  shareNoteTimer = setTimeout(() => { note.textContent = ''; }, 2500);
+}
+
+function renderAltPaths(r, p) {
+  const list = $('alt-paths-list');
+  const title = $('alt-paths-title');
+  list.innerHTML = '';
+  const ownIsOptimal = r.moves === r.optimal;
+  const { paths } = findShortestPaths(p.start, p.target, p.distToTarget, ownIsOptimal ? r.path : []);
+  if (paths.length === 0) {
+    title.textContent = 'Your ladder is the only shortest one.';
+    return;
+  }
+  title.textContent = ownIsOptimal ? 'Yours was a shortest ladder. Other shortest ones:' : (paths.length > 1 ? 'Shortest ladders:' : 'A shortest ladder:');
+  paths.forEach(path => {
+    const row = document.createElement('div');
+    row.className = 'alt-path';
+    path.forEach((word, i) => {
+      const chip = document.createElement('span');
+      chip.className = 'alt-word' + (i === 0 ? ' start' : '');
+      chip.textContent = word;
+      row.appendChild(chip);
+      if (i < path.length - 1) {
+        const arrow = document.createElement('span');
+        arrow.className = 'alt-arrow';
+        arrow.textContent = '→';
+        row.appendChild(arrow);
+      }
+    });
+    list.appendChild(row);
+  });
+}
+
+function setAnswerOpen(open) {
+  $('answer-pop').hidden = !open;
+  $('btn-answer').setAttribute('aria-expanded', String(open));
+}
+
+function toggleAnswer() {
+  const open = $('answer-pop').hidden;
+  if (open && state.lastResult && state.puzzle) renderAltPaths(state.lastResult, state.puzzle);
+  setAnswerOpen(open);
+}
+
 function showVictory(result, newlyUnlocked) {
   $('final-score').textContent = `${result.score} pts`;
+  const rating = $('victory-rating');
+  rating.textContent = result.rating;
+  rating.className = 'rating ' + result.rating.toLowerCase().replace(/[^a-z]+/g, '-').replace(/-$/, '');
   $('victory-stats').innerHTML = [
     ['Moves', `${result.moves} (best ${result.optimal})`],
     ['Hints', result.hints],
@@ -667,11 +914,20 @@ function showVictory(result, newlyUnlocked) {
     `<div><span class="label">${label}</span><strong>${value}</strong></div>`
   ).join('');
 
-  renderLadder($('victory-ladder'), result.path, {});
+  $('share-note').textContent = '';
   $('btn-next').textContent = result.daily ? 'Back to Menu' : 'Next';
 
   showView('victory');
-  newlyUnlocked.forEach((a, i) => setTimeout(() => showToast(a), i * 900));
+
+  const notices = [];
+  if (result.freezeUsed) {
+    notices.push({ icon: '❄️', title: 'Streak freeze used', text: `Your ${result.streak}-day streak is safe.`, kicker: 'Saved' });
+  }
+  if (result.freezeEarned) {
+    notices.push({ icon: '❄️', title: 'Streak freeze earned', text: `You have ${result.freezes} of ${MAX_FREEZES}.`, kicker: 'Reward' });
+  }
+  notices.forEach(queueBanner);
+  showAchievementBanners(newlyUnlocked);
 }
 
 function goNext() {
@@ -683,22 +939,69 @@ function goNext() {
   startPuzzle({ mode: r.mode, difficulty: r.difficulty });
 }
 
-function showToast(a) {
+const bannerQueue = [];
+let bannerBusy = false;
+
+function queueBanner(item) {
+  bannerQueue.push(item);
+  if (!bannerBusy) nextBanner();
+}
+
+function nextBanner() {
+  const item = bannerQueue.shift();
+  if (!item) {
+    bannerBusy = false;
+    return;
+  }
+  bannerBusy = true;
   const toast = document.createElement('div');
   toast.className = 'toast';
-  toast.innerHTML = `
-    <div class="badge">${a.icon}</div>
-    <div>
-      <div class="toast-title">Achievement unlocked!</div>
-      <strong>${a.name}</strong>
-      <div class="toast-desc">${a.description}</div>
-    </div>`;
+  const badge = document.createElement('div');
+  badge.className = 'badge';
+  badge.textContent = item.icon;
+  const body = document.createElement('div');
+  body.className = 'toast-body';
+  const head = document.createElement('div');
+  head.className = 'toast-head';
+  const kicker = document.createElement('span');
+  kicker.className = 'toast-title';
+  kicker.textContent = item.kicker || 'Unlocked';
+  const name = document.createElement('strong');
+  name.textContent = item.title;
+  head.append(kicker, name);
+  const desc = document.createElement('div');
+  desc.className = 'toast-desc';
+  desc.textContent = item.text;
+  body.append(head, desc);
+  toast.append(badge, body);
   $('toasts').appendChild(toast);
   requestAnimationFrame(() => toast.classList.add('show'));
   setTimeout(() => {
     toast.classList.remove('show');
-    setTimeout(() => toast.remove(), 400);
-  }, 4000);
+    setTimeout(() => {
+      toast.remove();
+      nextBanner();
+    }, 300);
+  }, BANNER_MS);
+}
+
+function showToast(a) {
+  queueBanner({ icon: a.icon, title: a.name, text: a.description, kicker: 'Unlocked' });
+}
+
+function showAchievementBanners(list) {
+  if (list.length === 0) return;
+  if (list.length <= 2) {
+    list.forEach(showToast);
+    return;
+  }
+  showToast(list[0]);
+  queueBanner({
+    icon: '🏆',
+    title: `+${list.length - 1} more achievements`,
+    text: 'Open the achievements screen to see them.',
+    kicker: 'Unlocked',
+  });
 }
 
 function renderAchievements() {
@@ -754,6 +1057,7 @@ function renderStats() {
     ['Best time (4)', stats.bestTime[4] !== null ? formatTime(stats.bestTime[4]) : '—'],
     ['Best time (5)', stats.bestTime[5] !== null ? formatTime(stats.bestTime[5]) : '—'],
     ['Daily streak', `${streak} 🔥`],
+    ['Streak freezes', `${stats.freezes} ❄️`],
   ].map(([label, value]) =>
     `<div><span class="label">${label}</span><strong>${value}</strong></div>`
   ).join('');
@@ -837,6 +1141,16 @@ function wireEvents() {
   $('btn-reset').addEventListener('click', resetPuzzle);
 
   $('btn-next').addEventListener('click', goNext);
+  $('btn-share').addEventListener('click', shareResult);
+  $('btn-answer').addEventListener('click', toggleAnswer);
+  $('answer-close').addEventListener('click', () => setAnswerOpen(false));
+  document.addEventListener('click', e => {
+    if (!$('answer-pop').hidden && !e.target.closest('#answer-pop, #btn-answer')) setAnswerOpen(false);
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') setAnswerOpen(false);
+  });
+  $('btn-indicator').addEventListener('click', () => setIndicator(!state.indicator));
 
   document.querySelectorAll('[data-lb]').forEach(btn =>
     btn.addEventListener('click', () => {
@@ -857,6 +1171,7 @@ function buildMockGrid() {
 
 async function init() {
   applyTheme(loadTheme());
+  state.indicator = loadIndicator();
   buildMockGrid();
   wireEvents();
   try {

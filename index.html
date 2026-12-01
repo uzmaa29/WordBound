@@ -14,6 +14,9 @@
 <header class="site-header" id="site-header" hidden>
   <button class="brand" data-go="menu" aria-label="Home"><span class="logo logo-mark" role="img" aria-label="WordBound"></span></button>
   <div class="header-icons">
+    <button id="btn-answer" class="icon-btn" aria-label="Shortest answer" title="Shortest answer" aria-expanded="false" aria-controls="answer-pop" hidden>
+      <svg viewBox="0 0 24 24"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9c.6.5 1 1.1 1 1.8V16h5v-.3c0-.7.4-1.3 1-1.8A6 6 0 0 0 12 3z"/></svg>
+    </button>
     <button class="icon-btn" data-go="stats" aria-label="Statistics" title="Statistics">
       <svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
     </button>
@@ -33,6 +36,14 @@
         </span>
       </span>
     </button>
+  </div>
+  <div id="answer-pop" class="answer-pop" role="dialog" aria-label="Shortest answer" hidden>
+    <div class="answer-head">
+      <strong>Shortest answer</strong>
+      <button id="answer-close" class="icon-btn answer-x" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    </div>
+    <p id="alt-paths-title" class="alt-title"></p>
+    <div id="alt-paths-list" class="alt-paths-list"></div>
   </div>
 </header>
 
@@ -119,6 +130,7 @@
     </div>
 
     <p class="target-line">Reach <strong id="target-word"></strong></p>
+    <p id="move-line" class="move-line"></p>
 
     <div class="board">
       <div id="ladder" class="ladder"></div>
@@ -130,11 +142,15 @@
       <button id="btn-submit" class="btn primary">Enter</button>
     </div>
 
+    <div id="closeness" class="closeness" hidden></div>
     <div id="message" class="message" role="status" aria-live="polite"></div>
 
     <div class="action-row">
       <button id="btn-hint" class="btn">Hint</button>
       <button id="btn-reset" class="btn">Reset</button>
+    </div>
+    <div class="action-row option-row">
+      <button id="btn-indicator" class="btn small-btn" aria-pressed="true">Closer/farther: On</button>
     </div>
   </section>
 
@@ -142,14 +158,14 @@
     <div class="card victory-card">
       <h1 class="victory-title">Solved!</h1>
       <div class="score-big"><span id="final-score"></span></div>
+      <div id="victory-rating" class="rating"></div>
       <div id="victory-stats" class="stats-grid"></div>
 
-      <h3>Your transformation</h3>
-      <div id="victory-ladder" class="board compact"></div>
-
       <div class="action-row">
+        <button id="btn-share" class="btn">Share result</button>
         <button id="btn-next" class="btn primary wide-action">Next</button>
       </div>
+      <p id="share-note" class="share-note" role="status" aria-live="polite"></p>
     </div>
   </section>
 
